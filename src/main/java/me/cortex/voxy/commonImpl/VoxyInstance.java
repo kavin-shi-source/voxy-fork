@@ -148,19 +148,26 @@ public abstract class VoxyInstance {
             this.activeWorldLock.unlockWrite(stamp);
             return null;
         }
+        try {
+            world = this.activeWorlds.get(identifier);
+            if (world == null) {
+                //Create world here
+                world = WorldEngineCreationGuard.tryCreate(
+                        () -> this.createWorld(identifier),
+                        e -> Logger.error("Failed to create world engine for", identifier, e)
+                );
+                if (world == null) {
+                    return null;
+                }
+            }
+            world.markActive();
 
-        world = this.activeWorlds.get(identifier);
-        if (world == null) {
-            //Create world here
-            world = this.createWorld(identifier);
+            if (incrementRef) world.acquireRef();
+            identifier.cachedEngineObject = new WeakReference<>(world);
+            return world;
+        } finally {
+            this.activeWorldLock.unlockWrite(stamp);
         }
-        world.markActive();
-
-        if (incrementRef) world.acquireRef();
-
-        this.activeWorldLock.unlockWrite(stamp);
-        identifier.cachedEngineObject = new WeakReference<>(world);
-        return world;
     }
 
 

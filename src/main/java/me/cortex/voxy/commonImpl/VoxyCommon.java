@@ -13,20 +13,32 @@ public class VoxyCommon implements ModInitializer {
     public static final boolean IS_IN_MINECRAFT;
 
     static {
-        ModContainer mod = (ModContainer) FabricLoader.getInstance().getModContainer("voxy").orElse(null);
-        if (mod == null) {
-            IS_IN_MINECRAFT = false;
-            Logger.error("Running voxy without minecraft");
-            MOD_VERSION = "<UNKNOWN>";
-            IS_DEDICATED_SERVER = false;
-        } else {
-            IS_IN_MINECRAFT = true;
-            var version = mod.getMetadata().getVersion().getFriendlyString();
-            var commit = mod.getMetadata().getCustomValue("commit").getAsString();
-            MOD_VERSION = version + "-" + commit.substring(0,7);
-            IS_DEDICATED_SERVER = FabricLoader.getInstance().getEnvironmentType() == EnvType.SERVER;
-            Serialization.init();
+        String modVersion = "<UNKNOWN>";
+        boolean inMinecraft = false;
+        boolean dedicatedServer = false;
+        try {
+            ModContainer mod = (ModContainer) FabricLoader.getInstance().getModContainer("voxy").orElse(null);
+            if (mod == null) {
+                Logger.error("Running voxy without minecraft");
+            } else {
+                inMinecraft = true;
+                var version = mod.getMetadata().getVersion().getFriendlyString();
+                var commitValue = mod.getMetadata().getCustomValue("commit");
+                var commit = commitValue == null ? null : commitValue.getAsString();
+                modVersion = VoxyMetadataUtil.buildVersionLabel(version, commit);
+                dedicatedServer = FabricLoader.getInstance().getEnvironmentType() == EnvType.SERVER;
+                Serialization.init();
+            }
+        } catch (Throwable e) {
+            Logger.error("Failed to initialize VoxyCommon", e);
         }
+
+        if (!inMinecraft) {
+            Logger.warn("Voxy initialized in degraded mode");
+        }
+        MOD_VERSION = modVersion;
+        IS_IN_MINECRAFT = inMinecraft;
+        IS_DEDICATED_SERVER = dedicatedServer;
     }
 
     //This is hardcoded like this because people do not understand what they are doing

@@ -181,6 +181,10 @@ dependencies {
     modCompileOnly("maven.modrinth:DistantHorizons:2.4.0-b-1.20.1")
     modRuntimeOnlyMsk("maven.modrinth:DistantHorizons:2.4.0-b-1.20.1")
     modRuntimeOnlyMsk("maven.modrinth:indium:1.0.36+mc1.20.1")
+
+    testImplementation(platform("org.junit:junit-bom:5.10.2"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 
@@ -189,6 +193,10 @@ tasks.withType(JavaCompile).configureEach {
     it.options.encoding = "UTF-8"
     it.options.release = targetJavaVersion
     it.options.deprecation = true
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
 }
 
 java {
@@ -233,7 +241,7 @@ tasks.jar {
 
     manifest {
         attributes(
-                "Multi-Release": "true"
+                "MixinConfigs": "client.voxy.mixins.json,common.voxy.mixins.json"
         )
     }
 
@@ -304,7 +312,7 @@ remapJar {
     if (!isInGHA) {
         def hash = gitCommitHash();
         if (!hash.equals("<UnknownCommit>")) {
-            archiveClassifier.set(hash);
+            archiveClassifier.set("${hash}-${buildtime()}");
         }
     }
 }
@@ -336,13 +344,7 @@ dependencies {
     include(implementation 'org.lz4:lz4-java:1.8.0')
     include(implementation('org.tukaani:xz:1.10'))
 
-    if (true) {
-        if (!isInGHA) {
-            minecraftRuntimeLibraries('org.xerial:sqlite-jdbc:3.49.1.0')
-        }
-    } else {
-        include(implementation('org.xerial:sqlite-jdbc:3.49.1.0'))
-    }
+    include(implementation('org.xerial:sqlite-jdbc:3.49.1.0'))
     //implementation 'org.rocksdb:rocksdbjni:8.10.0'
     //implementation 'redis.clients:jedis:5.1.0'
 }

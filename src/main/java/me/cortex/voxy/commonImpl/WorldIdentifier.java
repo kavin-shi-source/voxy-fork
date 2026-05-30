@@ -69,11 +69,7 @@ public class WorldIdentifier {
             this.cachedEngineObject = null;
             return null;
         }
-        var engine = instance.getOrCreate(this);
-        if (engine==null) {
-            throw new IllegalStateException("Engine null on creation");
-        }
-        return engine;
+        return instance.getOrCreate(this);
     }
 
     public WorldEngine getNullable() {

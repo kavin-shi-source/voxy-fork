@@ -71,8 +71,50 @@ public class DHImporter implements IDataImporter {
         }
     }
     private final ConcurrentLinkedDeque<Task> tasks = new ConcurrentLinkedDeque<>();
+
+    private static int readVarint(DataInputStream in) throws IOException {
+        int value = 0;
+        int shift = 0;
+        byte b;
+        do {
+            if (shift >= 32) throw new IOException("invalid varint");
+            b = in.readByte();
+            value |= (b & 127) << shift;
+            shift += 7;
+        } while ((b & 128) != 0);
+        return value;
+    }
+
+    private static int zigzagDecode(int n) {
+        return (n >>> 1) ^ -(n & 1);
+    }
+
+    private static final class ColumnData {
+        int[] counts = new int[64 * 64];
+        int[] offsets = new int[64 * 64];
+        int[] ids = new int[8192];
+        int[] heights = new int[8192];
+        int[] bottomYs = new int[8192];
+        byte[] skyLights = new byte[8192];
+        byte[] blockLights = new byte[8192];
+        int totalDataPoints;
+
+        void ensureCapacity(int requiredCapacity) {
+            var grown = DhColumnDataCapacity.ensureCapacity(
+                    new DhColumnDataCapacity.DataArrays(this.ids, this.heights, this.bottomYs, this.skyLights, this.blockLights),
+                    requiredCapacity
+            );
+            this.ids = grown.ids();
+            this.heights = grown.heights();
+            this.bottomYs = grown.bottomYs();
+            this.skyLights = grown.skyLights();
+            this.blockLights = grown.blockLights();
+        }
+    }
+
     private static final class WorkCTX {
         private final PreparedStatement stmt;
+        private final PreparedStatement stmtV2;
         private final ResettableArrayCache cache;
         private final long[] storageCache;
         private final byte[] colScratch;
@@ -81,9 +123,11 @@ public class DHImporter implements IDataImporter {
         private ByteBuffer zstdScratch;
         private ByteBuffer zstdScratch2;
         private final long zstdDCtx;
+        final ColumnData columnData = new ColumnData();
 
-        public WorkCTX(PreparedStatement stmt, int worldHeight) {
+        public WorkCTX(PreparedStatement stmt, PreparedStatement stmtV2, int worldHeight) {
             this.stmt = stmt;
+            this.stmtV2 = stmtV2;
             this.cache = new ResettableArrayCache(new BasicArrayCache());
             this.storageCache = new long[64*16*worldHeight];
             this.colScratch = new byte[1<<16];
@@ -120,13 +164,15 @@ public class DHImporter implements IDataImporter {
         this.service = servicePool.createService(()->{
             try {
                 var dataFetchStmt = this.db.prepareStatement("SELECT Data,ColumnGenerationStep,Mapping FROM FullData WHERE DetailLevel = 0 AND PosX = ? AND PosZ = ?;");
-                var ctx = new WorkCTX(dataFetchStmt, this.worldHeightSections*16);
+                var dataFetchStmtV2 = this.db.prepareStatement("SELECT Data,NorthAdjData,SouthAdjData,EastAdjData,WestAdjData,ColumnGenerationStep,Mapping FROM FullData WHERE DetailLevel = 0 AND PosX = ? AND PosZ = ?;");
+                var ctx = new WorkCTX(dataFetchStmt, dataFetchStmtV2, this.worldHeightSections*16);
                 return new Pair<>(()->{
-                    this.importSection(dataFetchStmt, ctx, this.tasks.poll());
+                    this.importSection(ctx, this.tasks.poll());
                 },()->{
                     ctx.free();
                     try {
                         dataFetchStmt.close();
+                        dataFetchStmtV2.close();
                     } catch (SQLException e) {
                         throw new RuntimeException(e);
                     }
@@ -152,7 +198,7 @@ public class DHImporter implements IDataImporter {
                     int z = resSet.getInt(2);
                     int compression = resSet.getInt(3);
                     int format = resSet.getInt(4);
-                    if (format != 1) {
+                    if (format != 1 && format != 2) {
                         Logger.warn("Unknown format mode: " + format);
                         continue;
                     }
@@ -301,42 +347,58 @@ public class DHImporter implements IDataImporter {
             ctx.cache.reset();
             return new XZInputStream(IOUtils.toBufferedInputStream(in), -1, false, ctx.cache);
         } else if (decompressor == 4) {
-            if (ctx.zstdScratch == null) {
-                ctx.zstdScratch = MemoryUtil.memAlloc(8196);
-                ctx.zstdScratch2 = MemoryUtil.memAlloc(8196);
+            byte[] compressed = DhStreamReader.readAllBytes(in, 65536);
+            if (ctx.zstdScratch == null || ctx.zstdScratch.capacity() < compressed.length) {
+                if (ctx.zstdScratch != null) {
+                    MemoryUtil.memFree(ctx.zstdScratch);
+                }
+                ctx.zstdScratch = MemoryUtil.memAlloc(Math.max(65536, compressed.length));
+            }
+            if (ctx.zstdScratch2 == null) {
+                ctx.zstdScratch2 = MemoryUtil.memAlloc(262144);
             }
             ctx.zstdScratch.clear();
+            ctx.zstdScratch.put(compressed);
+            ctx.zstdScratch.limit(compressed.length).rewind();
             ctx.zstdScratch2.clear();
-            try(var channel = Channels.newChannel(in)) {
-                while (IOUtils.read(channel, ctx.zstdScratch) == 0) {
-                    var newBuffer = MemoryUtil.memAlloc(ctx.zstdScratch.position()*2);
-                    newBuffer.put(ctx.zstdScratch.rewind());
-                    MemoryUtil.memFree(ctx.zstdScratch);
-                    ctx.zstdScratch = newBuffer;
+            var baos = new java.io.ByteArrayOutputStream();
+            long srcPos = 0;
+            long srcSize = ctx.zstdScratch.remaining();
+            while (srcPos < srcSize) {
+                ctx.zstdScratch.position((int)srcPos);
+                long contentSize = Zstd.ZSTD_getFrameContentSize(ctx.zstdScratch);
+                if (contentSize == Zstd.ZSTD_CONTENTSIZE_ERROR || contentSize == Zstd.ZSTD_CONTENTSIZE_UNKNOWN) {
+                    long estimated = Math.min(srcSize - srcPos, 1024L * 1024) * 10;
+                    if ((int)estimated > ctx.zstdScratch2.capacity()) {
+                        MemoryUtil.memFree(ctx.zstdScratch2);
+                        ctx.zstdScratch2 = MemoryUtil.memAlloc((int)estimated);
+                    }
+                    contentSize = ctx.zstdScratch2.capacity();
                 }
-            }
-            ctx.zstdScratch.limit(ctx.zstdScratch.position()).rewind();
-            {
-                int decompSize = (int) Zstd.ZSTD_getFrameContentSize(ctx.zstdScratch);
-                if (ctx.zstdScratch2.capacity() < decompSize) {
+                if ((int)contentSize > ctx.zstdScratch2.capacity()) {
                     MemoryUtil.memFree(ctx.zstdScratch2);
-                    ctx.zstdScratch2 = MemoryUtil.memAlloc((int) (decompSize * 1.1));
+                    ctx.zstdScratch2 = MemoryUtil.memAlloc((int)(contentSize * 1.1));
                 }
+                ctx.zstdScratch2.clear();
+                long decompResult = Zstd.nZSTD_decompressDCtx(ctx.zstdDCtx,
+                    MemoryUtil.memAddress(ctx.zstdScratch2), ctx.zstdScratch2.capacity(),
+                    MemoryUtil.memAddress(ctx.zstdScratch) + srcPos, srcSize - srcPos);
+                if (Zstd.ZSTD_isError(decompResult)) {
+                    throw new IllegalStateException("ZSTD EXCEPTION: " + Zstd.ZSTD_getErrorName(decompResult));
+                }
+                byte[] arr = new byte[(int)decompResult];
+                ctx.zstdScratch2.get(arr);
+                baos.write(arr);
+                srcPos += Zstd.nZSTD_findFrameCompressedSize(MemoryUtil.memAddress(ctx.zstdScratch) + srcPos, srcSize - srcPos);
+                ctx.zstdScratch2.clear();
             }
-            long size = Zstd.ZSTD_decompressDCtx(ctx.zstdDCtx, ctx.zstdScratch, ctx.zstdScratch2);
-            if (Zstd.ZSTD_isError(size)) {
-                throw new IllegalStateException("ZSTD EXCEPTION: " + Zstd.ZSTD_getErrorName(size));
-            }
-            ctx.zstdScratch2.limit((int) size);
-            return new ByteBufferBackedInputStream(ctx.zstdScratch2);
+            return new java.io.ByteArrayInputStream(baos.toByteArray());
         } else {
             throw new IllegalArgumentException("Unknown compressor " + decompressor);
         }
     }
 
-    //TODO: create VoxelizedSection of 32*32*32
-    private void readColumnData(int X, int Z, InputStream in, WorkCTX ctx, long[] mapping) throws IOException {
-        //TODO: add datacache betweein XZ input stream
+    private void readColumnDataV1(int X, int Z, InputStream in, WorkCTX ctx, long[] mapping) throws IOException {
         var stream = new DataInputStream(in);
         long[] storage = ctx.storageCache;
         VoxelizedSection section = ctx.section;
@@ -356,17 +418,12 @@ public class DHImporter implements IDataImporter {
                     int startY = getMinHeight(entry);
                     int tall = getHeight(entry);
                     int endY = Math.min(startY+tall, this.worldHeightSections*16);
-                    //if (endY < startY+tall && ((this.worldHeightSections*16)+1 != startY+tall)) {
-                    //    int a = 0;
-                    //}
-                    //Insert all entries into data cache
                     startY = ExpansionUtil.expand(startY, 0b11111111_00_1111_0000_0000);
                     endY = ExpansionUtil.expand(endY, 0b11111111_00_1111_0000_0000);
                     final int Msk = 0b11111111_00_1111_0000_0000;
                     final int iMsk1 = (~Msk)+1;
                     for (int y = startY; y != endY; y = (y+iMsk1)&Msk) {
                         storage[y+bPos] = mEntry;
-                        //touched[(idx >>> 12)>>6] |= 1L<<(idx&0x3f);
                     }
                 }
             }
@@ -394,24 +451,197 @@ public class DHImporter implements IDataImporter {
                     this.updateCallback.onUpdate(count, this.totalChunks);
                 }
                 Arrays.fill(storage, 0);
-                //Process batch
             }
         }
         stream.close();
     }
-    private void importSection(PreparedStatement dataFetchStmt, WorkCTX ctx, Task task) {
+
+    private void readColumnDataV2(int X, int Z, InputStream mainIn, InputStream northIn, InputStream southIn, InputStream eastIn, InputStream westIn, WorkCTX ctx, long[] mapping) throws IOException {
+        ColumnData cd = ctx.columnData;
+        Arrays.fill(cd.counts, 0);
+        cd.totalDataPoints = 0;
+
+        readV2DataBlob(mainIn, cd, 1, 63, 1, 63);
+        if (northIn != null) readV2DataBlob(northIn, cd, 0, 64, 0, 1);
+        if (southIn != null) readV2DataBlob(southIn, cd, 0, 64, 63, 64);
+        if (eastIn != null) readV2DataBlob(eastIn, cd, 63, 64, 0, 64);
+        if (westIn != null) readV2DataBlob(westIn, cd, 0, 1, 0, 64);
+
+        long[] storage = ctx.storageCache;
+        VoxelizedSection section = ctx.section;
+        for (int x = 0; x < 64; x++) {
+            for (int z = 0; z < 64; z++) {
+                int bPos = ExpansionUtil.expand(x&0xF, 0b00_00_0000_0000_1111) |
+                           ExpansionUtil.expand(z, 0b00_11_0000_1111_0000);
+                int idx = x * 64 + z;
+                int count = cd.counts[idx];
+                int offset = cd.offsets[idx];
+                for (int j = 0; j < count; j++) {
+                    int dpIdx = offset + j;
+                    int id = cd.ids[dpIdx];
+                    if (id < 0 || id >= mapping.length) {
+                        Logger.warn("Invalid mapping ID " + id + " at x=" + x + " z=" + z + " j=" + j + " mappingSize=" + mapping.length);
+                        continue;
+                    }
+                    long mEntry = Mapper.withLight(mapping[id], (cd.blockLights[dpIdx] << 4) | cd.skyLights[dpIdx]);
+                    int startY = cd.bottomYs[dpIdx];
+                    int tall = cd.heights[dpIdx];
+                    int endY = Math.min(startY+tall, this.worldHeightSections*16);
+                    startY = ExpansionUtil.expand(startY, 0b11111111_00_1111_0000_0000);
+                    endY = ExpansionUtil.expand(endY, 0b11111111_00_1111_0000_0000);
+                    final int Msk = 0b11111111_00_1111_0000_0000;
+                    final int iMsk1 = (~Msk)+1;
+                    for (int y = startY; y != endY; y = (y+iMsk1)&Msk) {
+                        storage[y+bPos] = mEntry;
+                    }
+                }
+            }
+
+            if ((x+1)%16==0) {
+                for (int sz = 0; sz < 4; sz++) {
+                    for (int sy = 0; sy < this.worldHeightSections; sy++) {
+                        {
+                            int secBase = (sz|(sy<<2))<<12;
+                            int nonAirCount = 0;
+                            final var dat = section.section;
+                            for (int i = 0; i < 4096; i++) {
+                                nonAirCount += Mapper.isAir(dat[i] = storage[i+secBase])?0:1;
+                            }
+                            section.lvl0NonAirCount = nonAirCount;
+                        }
+
+                        WorldVoxilizedSectionMipper.mipSection(section, this.engine.getMapper());
+
+                        section.setPosition(X*4+(x>>4), sy+(this.bottomOfWorld>>4), (Z*4)+sz);
+                        WorldUpdater.insertUpdate(this.engine, section);
+                    }
+
+                    int count = this.processedChunks.incrementAndGet();
+                    this.updateCallback.onUpdate(count, this.totalChunks);
+                }
+                Arrays.fill(storage, 0);
+            }
+        }
+    }
+
+    private void readV2DataBlob(InputStream in, ColumnData cd, int minX, int maxX, int minZ, int maxZ) throws IOException {
+        var stream = new DataInputStream(in);
+        try {
+            for (int x = minX; x < maxX; x++) {
+                for (int z = minZ; z < maxZ; z++) {
+                    int idx = x * 64 + z;
+                    cd.counts[idx] = readVarint(stream);
+                }
+            }
+
+            cd.totalDataPoints = DhV2ColumnLayout.assignOffsets(cd.counts, cd.offsets, minX, maxX, minZ, maxZ, cd.totalDataPoints);
+            cd.ensureCapacity(cd.totalDataPoints);
+
+            for (int x = minX; x < maxX; x++) {
+                for (int z = minZ; z < maxZ; z++) {
+                    int idx = x * 64 + z;
+                    int count = cd.counts[idx];
+                    int offset = cd.offsets[idx];
+                    for (int i = 0; i < count; i++) {
+                        int dpIdx = offset + i;
+                        int encodedId = readVarint(stream);
+                        // V2 stores the mapping id here plus 2 presence flags:
+                        // bit 0 -> bottomY delta/error stream has an entry
+                        // bit 1 -> packed light stream has an entry
+                        cd.ids[dpIdx] = encodedId >> 2;
+                        cd.bottomYs[dpIdx] = encodedId & 1;
+                        cd.blockLights[dpIdx] = (byte)((encodedId & 2) != 0 ? 1 : 0);
+                        cd.skyLights[dpIdx] = 0;
+                        cd.heights[dpIdx] = 0;
+                    }
+                }
+            }
+
+            for (int x = minX; x < maxX; x++) {
+                for (int z = minZ; z < maxZ; z++) {
+                    int idx = x * 64 + z;
+                    int count = cd.counts[idx];
+                    int offset = cd.offsets[idx];
+                    for (int i = 0; i < count; i++) {
+                        cd.heights[offset + i] = readVarint(stream);
+                    }
+                }
+            }
+
+            int previousBottomY = 0;
+            for (int x = minX; x < maxX; x++) {
+                for (int z = minZ; z < maxZ; z++) {
+                    int idx = x * 64 + z;
+                    int count = cd.counts[idx];
+                    int offset = cd.offsets[idx];
+                    for (int i = 0; i < count; i++) {
+                        int dpIdx = offset + i;
+                        int error = 0;
+                        if (cd.bottomYs[dpIdx] != 0) {
+                            error = zigzagDecode(readVarint(stream));
+                        }
+                        int bottomY = previousBottomY - cd.heights[dpIdx] + error;
+                        cd.bottomYs[dpIdx] = bottomY;
+                        previousBottomY = bottomY;
+                    }
+                }
+            }
+
+            for (int x = minX; x < maxX; x++) {
+                for (int z = minZ; z < maxZ; z++) {
+                    int idx = x * 64 + z;
+                    int count = cd.counts[idx];
+                    int offset = cd.offsets[idx];
+                    for (int i = 0; i < count; i++) {
+                        int dpIdx = offset + i;
+                        if (cd.blockLights[dpIdx] != 0) {
+                            byte packedLight = stream.readByte();
+                            cd.skyLights[dpIdx] = (byte)(packedLight & 0xF);
+                            cd.blockLights[dpIdx] = (byte)((packedLight >> 4) & 0xF);
+                        } else {
+                            cd.skyLights[dpIdx] = 0;
+                            cd.blockLights[dpIdx] = 0;
+                        }
+                    }
+                }
+            }
+
+        } finally {
+            stream.close();
+        }
+    }
+
+    private void importSection(WorkCTX ctx, Task task) {
         if (!this.isRunning) {
             return;
         }
         try {
-            dataFetchStmt.setInt(1, task.x);
-            dataFetchStmt.setInt(2, task.z);
-            try (var rs = dataFetchStmt.executeQuery()) {
-                var mapping = readMappings(createDecompressedStream(task.compression, rs.getBinaryStream(3), ctx), ctx);
-                //var columnGenStep = new byte[64*64];
-                //readStream(rs.getBinaryStream(2), cache, columnGenStep);
-                readColumnData(task.x, task.z, createDecompressedStream(task.compression, rs.getBinaryStream(1), ctx), ctx, mapping);
-            };
+            if (task.fmt == 2) {
+                ctx.stmtV2.setInt(1, task.x);
+                ctx.stmtV2.setInt(2, task.z);
+                try (var rs = ctx.stmtV2.executeQuery()) {
+                    if (!rs.next()) return;
+                    var mapping = readMappings(createDecompressedStream(task.compression, rs.getBinaryStream(7), ctx), ctx);
+                    InputStream mainData = createDecompressedStream(task.compression, rs.getBinaryStream(1), ctx);
+                    InputStream northStream = rs.getBinaryStream(2);
+                    InputStream southStream = rs.getBinaryStream(3);
+                    InputStream eastStream = rs.getBinaryStream(4);
+                    InputStream westStream = rs.getBinaryStream(5);
+                    InputStream northData = northStream != null ? createDecompressedStream(task.compression, northStream, ctx) : null;
+                    InputStream southData = southStream != null ? createDecompressedStream(task.compression, southStream, ctx) : null;
+                    InputStream eastData = eastStream != null ? createDecompressedStream(task.compression, eastStream, ctx) : null;
+                    InputStream westData = westStream != null ? createDecompressedStream(task.compression, westStream, ctx) : null;
+                    readColumnDataV2(task.x, task.z, mainData, northData, southData, eastData, westData, ctx, mapping);
+                }
+            } else {
+                ctx.stmt.setInt(1, task.x);
+                ctx.stmt.setInt(2, task.z);
+                try (var rs = ctx.stmt.executeQuery()) {
+                    if (!rs.next()) return;
+                    var mapping = readMappings(createDecompressedStream(task.compression, rs.getBinaryStream(3), ctx), ctx);
+                    readColumnDataV1(task.x, task.z, createDecompressedStream(task.compression, rs.getBinaryStream(1), ctx), ctx, mapping);
+                }
+            }
         } catch (SQLException | IOException e) {
             throw new RuntimeException(e);
         }

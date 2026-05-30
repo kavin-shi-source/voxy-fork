@@ -42,9 +42,6 @@
   "suggests": {
     "java": ">=21"
   },
-  "suggests": {
-    "java": ">=21"
-  },
   "conflicts": {
     "starlight": "*"
   },
