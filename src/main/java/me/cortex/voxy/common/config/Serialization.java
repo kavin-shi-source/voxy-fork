@@ -166,10 +166,11 @@ public class Serialization {
         Logger.info("Registered " + count + " config types");
     }
 
-    private static List<String> collectAllClasses(String pack) {
+    static List<String> collectAllClasses(InputStream stream, String pack) {
+        if (stream == null) {
+            return List.of();
+        }
         try {
-            InputStream stream = Serialization.class.getClassLoader()
-                    .getResourceAsStream(pack.replaceAll("[.]", "/"));
             BufferedReader reader = new BufferedReader(new InputStreamReader(stream));
             return reader.lines().flatMap(inner -> {
                 if (inner.endsWith(".class")) {
@@ -180,6 +181,17 @@ public class Serialization {
                     return Stream.of();
                 }
             }).collect(Collectors.toList());
+        } catch (Exception e) {
+            Logger.error("Failed to collect classes in package: " + pack, e);
+            return List.of();
+        }
+    }
+
+    private static List<String> collectAllClasses(String pack) {
+        try {
+            InputStream stream = Serialization.class.getClassLoader()
+                    .getResourceAsStream(pack.replaceAll("[.]", "/"));
+            return collectAllClasses(stream, pack);
         } catch (Exception e) {
             Logger.error("Failed to collect classes in package: " + pack, e);
             return List.of();
